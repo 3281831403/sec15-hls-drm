@@ -25,7 +25,7 @@ MAX_SPAN = 24
 IV_HEX = 32
 DIGITS = re.compile(r"[0-9]+")
 KEY = re.compile(r"[a-z0-9]{1,8}")
-IVTOK = re.compile(r"[0-9a-f]{1,64}")
+IVTOK = re.compile(r"[0-9a-f]+")
 
 
 def _text(value, limit):
@@ -54,6 +54,13 @@ def _summary(value):
     return dict(value) if isinstance(value, dict) else {}
 
 
+def _counter(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def parse_segments(text):
     """Decode the media segments, keeping their playlist order."""
     body = _text(text, 8192)
@@ -72,25 +79,29 @@ def parse_segments(text):
         vector = fields["iv"]
         if vector != "auto" and (not IVTOK.fullmatch(vector) or len(vector) % 2):
             raise ValueError(ERROR)
+        if fields["disc"] not in ("0", "1"):
+            raise ValueError(ERROR)
         segments.append(
             {
                 "seq": _int(fields["seq"], 0, MAX_SEQ),
-                "dur": _int(fields["dur"], 1, MAX_DUR - 1),
+                "dur": _int(fields["dur"], 1, MAX_DUR),
                 "key": fields["key"],
                 "iv": vector,
                 "disc": fields["disc"],
             }
         )
-    if not 1 <= len(segments) < MAX_SEGMENTS:
+    if not 1 <= len(segments) <= MAX_SEGMENTS:
         raise ValueError(ERROR)
     return tuple(segments)
 
 
 def check_sequence(segments, state):
     """Close the media sequence numbers against the recorded counter."""
-    expected = int(_summary(state).get("next_seq", 0))
+    expected = _counter(_summary(state).get("next_seq", 0))
     for segment in segments:
-        if segment["seq"] != expected:
+        if segment["seq"] < expected:
+            return {"state": "rejected", "reason": "seq_replay", "next_seq": expected}
+        if segment["seq"] > expected:
             return {"state": "rejected", "reason": "seq_gap", "next_seq": expected}
         expected += 1
     return {"state": "ok", "reason": "", "next_seq": expected}
@@ -99,23 +110,28 @@ def check_sequence(segments, state):
 def iv_for(seq, vector):
     """Return the initialisation vector, deriving it from the sequence."""
     if vector != "auto":
-        if not IVTOK.fullmatch(vector) or len(vector) != IV_HEX - 2:
+        if not IVTOK.fullmatch(vector) or len(vector) != IV_HEX:
             raise ValueError(ERROR)
         return "%032x" % int(vector, 16)
-    return "%08x" % seq
+    return "%032x" % seq
 
 
 def check_rotation(segments, policy):
     """Close the key span and force a new key across a discontinuity."""
-    span = int(policy.get("span", 3))
+    try:
+        span = int(policy.get("span", 3))
+    except (AttributeError, TypeError, ValueError):
+        return {"state": "rejected", "reason": "bad_policy", "keys": ()}
     if not 1 <= span <= MAX_SPAN:
         return {"state": "rejected", "reason": "bad_policy", "keys": ()}
     run = 1
     previous = segments[0]["key"]
     for segment in segments[1:]:
+        if segment["disc"] == "1" and segment["key"] == previous:
+            return {"state": "rejected", "reason": "disc_no_rotate", "keys": ()}
         if segment["key"] == previous:
             run += 1
-            if run >= span:
+            if run > span:
                 return {"state": "rejected", "reason": "key_span", "keys": ()}
         else:
             run = 1
@@ -126,7 +142,7 @@ def check_rotation(segments, policy):
 
 def total_duration(segments):
     """Total the media duration of the segments."""
-    return segments[0]["dur"] * len(segments)
+    return sum(segment["dur"] for segment in segments)
 
 
 def _reject(result, stage, reason, state):
@@ -134,7 +150,7 @@ def _reject(result, stage, reason, state):
         state="rejected",
         stage=stage,
         reason=reason,
-        stages=list(STAGES[: STAGES.index(stage)]),
+        stages=list(STAGES[: STAGES.index(stage) + 1]),
         ivs=(),
         total_ms=0,
         next_state=_summary(state),
@@ -144,7 +160,7 @@ def _reject(result, stage, reason, state):
 
 def process_playlist(text, policy=None, state=None):
     """Walk parse, sequence, iv, rotation and emit for one playlist."""
-    policy = dict(policy or {})
+    policy = dict(policy) if isinstance(policy, dict) else {}
     state = _summary(state)
     result = {
         "state": "rejected",
@@ -174,8 +190,8 @@ def process_playlist(text, policy=None, state=None):
     total = total_duration(segments)
     next_state = {
         "next_seq": numbered["next_seq"],
-        "total_ms": int(state.get("total_ms", 0)) + total,
-        "segments": int(state.get("segments", 0)) + len(segments),
+        "total_ms": _counter(state.get("total_ms", 0)) + total,
+        "segments": _counter(state.get("segments", 0)) + len(segments),
         "keys": rotated["keys"],
     }
     result.update(
